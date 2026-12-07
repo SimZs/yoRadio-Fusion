@@ -138,7 +138,10 @@ void setup() {
   pm.on_end_setup();
 }
 
+extern void flushPendingToneSettings();
+
 void loop() {
+  flushPendingToneSettings();
   timekeeper.loop1();
   telnet.loop();
 #ifdef USE_DLNA
