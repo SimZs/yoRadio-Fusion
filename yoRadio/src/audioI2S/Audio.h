@@ -6,6 +6,7 @@
 #pragma once
 #pragma GCC optimize("Ofast")
 #include "audiolib_structs.hpp"
+#include "stereo_peak_limiter.h"
 #include "esp_arduino_version.h"
 #include "esp_dsp.h"
 #include "psram_unique_ptr.hpp"
@@ -27,6 +28,7 @@
 #include <libb64/cencode.h>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -337,6 +339,9 @@ class Audio {
     NetworkClientSecure clientsecure;
     NetworkClient*      m_client = nullptr;
 
+    std::recursive_mutex m_eqMutex;
+    bool m_eqBypass = true;
+    StereoPeakLimiter m_eqLimiter;
     SemaphoreHandle_t mutex_playAudioData;
     SemaphoreHandle_t mutex_audioTask;
     SemaphoreHandle_t mutex_audioTaskIsDecoding;
