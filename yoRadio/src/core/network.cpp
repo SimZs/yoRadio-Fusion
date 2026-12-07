@@ -55,114 +55,68 @@ void MyNetwork::WiFiLostConnection(WiFiEvent_t event, WiFiEventInfo_t info){
   WiFi.reconnect();
 }
 
-bool MyNetwork::wifiBegin(bool silent){
-	
-	// MOCNY RESET WiFi przed rozpoczęciem
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
-    delay(1000);  // Dłuższe opóźnienie!
-    WiFi.mode(WIFI_STA);
-    delay(500);
-	
-	
-  uint8_t ls = (config.store.lastSSID == 0 || config.store.lastSSID > config.ssidsCount) ? 0 : config.store.lastSSID - 1;
-  uint8_t startedls = ls;
-  uint8_t errcnt = 0;
-  
-  while (true) {
-    if(!silent){
-      Serial.printf("##[BOOT]#\tAttempt to connect to %s\n", config.ssids[ls].ssid);
-      Serial.print("##[BOOT]#\t");
-      display.putRequest(BOOTSTRING, ls);
-    }
-    // KLUCZOWE: Poczekaj aż WiFi będzie w stanie gotowym
-        WiFi.disconnect(true);
-        while(WiFi.status() == WL_CONNECTED) {
-		delay(100);
-		};
-        
-        // Sprawdź czy WiFi jest gotowy
-        int waitCount = 0;
-        while(WiFi.status() == WL_DISCONNECTED && waitCount < 20) {
-            delay(100);
-            waitCount++;
-        }
-        
-        // Wymuś stan IDLE jeśli nadal łączy
-        if(WiFi.status() != WL_IDLE_STATUS && WiFi.status() != WL_DISCONNECTED) {
-            WiFi.mode(WIFI_OFF);
-            delay(500);
-            WiFi.mode(WIFI_STA);
-            delay(500);
-        }
-    WiFi.begin(config.ssids[ls].ssid, config.ssids[ls].password);
-    while (WiFi.status() != WL_CONNECTED) {
-      if(!silent) Serial.print(".");
+#ifndef WIFI_CONNECT_TIMEOUT_MS
+  #define WIFI_CONNECT_TIMEOUT_MS 20000UL
+#endif
+#ifndef WIFI_CONNECT_PASSES
+  #define WIFI_CONNECT_PASSES 2
+#endif
+
+bool MyNetwork::wifiBegin(bool silent) {
+  if (config.ssidsCount == 0) return false;
+
+  const uint8_t first = (config.store.lastSSID > 0 &&
+                        config.store.lastSSID <= config.ssidsCount)
+                           ? config.store.lastSSID - 1 : 0;
+  // Credentials are owned by wifi.csv. Do not write driver state to NVS
+  // on every boot, or stop STA immediately before asking it to connect.
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+
+  for (uint8_t pass = 0; pass < WIFI_CONNECT_PASSES; ++pass) {
+    if (!WiFi.mode(WIFI_STA)) {
+      Serial.printf("##[WIFI]# STA initialization failed, pass %u\n", pass + 1);
       delay(500);
-      if(REAL_LEDBUILTIN!=255 && !silent) digitalWrite(REAL_LEDBUILTIN, !digitalRead(REAL_LEDBUILTIN));
-      errcnt++;
-      if (errcnt > WIFI_ATTEMPTS) {
-        errcnt = 0;
-        ls++;
-        if (ls > config.ssidsCount - 1) ls = 0;
-        if(!silent) Serial.println();
-        WiFi.mode(WIFI_OFF);
-        break;
+      continue;
+    }
+    delay(200);
+    WiFi.setSleep(false);
+
+    for (uint8_t offset = 0; offset < config.ssidsCount; ++offset) {
+      const uint8_t index = (first + offset) % config.ssidsCount;
+      WiFi.disconnect(false, false);
+      delay(100);
+      if (!silent) display.putRequest(BOOTSTRING, index);
+      Serial.printf("##[WIFI]# Connect to %s, pass %u/%u\n",
+                    config.ssids[index].ssid, pass + 1, WIFI_CONNECT_PASSES);
+      WiFi.begin(config.ssids[index].ssid, config.ssids[index].password);
+      const uint32_t started = millis();
+      while (WiFi.status() != WL_CONNECTED &&
+             uint32_t(millis() - started) < WIFI_CONNECT_TIMEOUT_MS) {
+        delay(250);
+        if (REAL_LEDBUILTIN != 255 && !silent)
+          digitalWrite(REAL_LEDBUILTIN, !digitalRead(REAL_LEDBUILTIN));
       }
+      if (WiFi.status() == WL_CONNECTED) {
+        config.setLastSSID(index + 1);
+        WiFi.setAutoReconnect(true);
+        Serial.printf("##[WIFI]# Connected, IP %s, RSSI %d dBm\n",
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        return true;
+      }
+      Serial.printf("##[WIFI]# Attempt timed out, status %d\n", WiFi.status());
     }
-    if (WiFi.status() != WL_CONNECTED && ls == startedls) {
-      return false; break;
-    }
-    if (WiFi.status() == WL_CONNECTED) {
-      config.setLastSSID(ls + 1);
-      return true; break;
+    // One orderly restart only after a complete failed pass.
+    WiFi.disconnect(false, false);
+    if (pass + 1 < WIFI_CONNECT_PASSES) {
+      WiFi.mode(WIFI_OFF);
+      delay(500);
     }
   }
+  Serial.println("##[WIFI]# Saved networks unavailable after both passes");
   return false;
 }
 
-
-/*
-bool MyNetwork::wifiBegin(bool silent){
-  uint8_t ls = (config.store.lastSSID == 0 || config.store.lastSSID > config.ssidsCount) ? 0 : config.store.lastSSID - 1;
-  uint8_t startedls = ls;
-  uint8_t errcnt = 0;
-  //WiFi.mode(WIFI_STA);
-  while (true) {
-    if(!silent){
-      Serial.printf("##[BOOT]#\tAttempt to connect to %s\n", config.ssids[ls].ssid);
-      Serial.print("##[BOOT]#\t");
-      display.putRequest(BOOTSTRING, ls);
-    }
-    //WiFi.disconnect(true, true); //disconnect & erase internal credentials https://github.com/e2002/yoradio/pull/164/commits/89d8b4450dde99cd7930b84bb14d81dab920b879
-    //delay(100);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(config.ssids[ls].ssid, config.ssids[ls].password);
-    while (WiFi.status() != WL_CONNECTED) {
-      if(!silent) Serial.print(".");
-      delay(500);
-      if(REAL_LEDBUILTIN!=255 && !silent) digitalWrite(REAL_LEDBUILTIN, !digitalRead(REAL_LEDBUILTIN));
-      errcnt++;
-      if (errcnt > WIFI_ATTEMPTS) {
-        errcnt = 0;
-        ls++;
-        if (ls > config.ssidsCount - 1) ls = 0;
-        if(!silent) Serial.println();
-        WiFi.mode(WIFI_OFF);
-        break;
-      }
-    }
-    if (WiFi.status() != WL_CONNECTED && ls == startedls) {
-      return false; break;
-    }
-    if (WiFi.status() == WL_CONNECTED) {
-      config.setLastSSID(ls + 1);
-      return true; break;
-    }
-  }
-  return false;
-}
-*/
 void searchWiFi(void * pvParameters){
   if(!network.wifiBegin(true)){
     delay(10000);
