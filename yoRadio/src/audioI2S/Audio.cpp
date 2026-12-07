@@ -16,6 +16,7 @@ char audioI2SVers[] = "\
 *****************************************************************************************************************************************************/
 
 #include "Audio.h"
+#include "pcm_saturate.h"
 #include "aac_decoder/aac_decoder.h"
 #include "flac_decoder/flac_decoder.h"
 #include "mp3_decoder/mp3_decoder.h"
@@ -3415,10 +3416,15 @@ void IRAM_ATTR Audio::playChunk() {
     if (m_plCh.count > 0) goto i2swrite; // Not all samples could be written to I2S during the last run
     audio_process_raw_samples(m_outBuff.get(), m_validSamples);
     //------------------------------------------------------------------------------------------
-    for (int i = 0; i < m_validSamples; i++) {
-        calculateVUlevel(&m_outBuff[i * 2]);
-        IIR_filter(&m_outBuff[i * 2]);
-        Gain(&m_outBuff[i * 2]);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_eqMutex);
+        for (int i = 0; i < m_validSamples; i++) {
+            calculateVUlevel(&m_outBuff[i * 2]);
+            // Apply the listening volume first so its real headroom is
+            // available to the EQ, rather than clipping before attenuation.
+            Gain(&m_outBuff[i * 2]);
+            if (!m_eqBypass) IIR_filter(&m_outBuff[i * 2]);
+        }
     }
     processSpectrum();
     if (m_f_forceMono) stereo2mono(m_outBuff.get(), m_validSamples);
@@ -6295,6 +6301,7 @@ uint16_t Audio::getVUlevel() {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::setTone(float gainLowPass, float gainBandPass, float gainHighPass) {
+    std::lock_guard<std::recursive_mutex> lock(m_eqMutex);
 
     // gainLowPass   set between -12 ... +12 dB
     // gainBandPass  set between -12 ... +12 dB
@@ -6540,6 +6547,9 @@ void Audio::stereo2mono(int32_t* buff, uint16_t validSamples) {
 //            ***     D i g i t a l   b i q u a d r a t i c     f i l t e r     ***
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) filters
+    std::lock_guard<std::recursive_mutex> lock(m_eqMutex);
+    m_eqBypass = m_audio_items.gain_ls_db == 0.0f &&
+                 m_audio_items.gain_peq_db == 0.0f && m_audio_items.gain_hs_db == 0.0f;
 
     AUDIO_LOG_DEBUG("gain gain_ls_db %f, gain gain_peq_db %f, gain gain_hs_db %f", m_audio_items.gain_ls_db, m_audio_items.gain_peq_db, m_audio_items.gain_hs_db);
 
@@ -6548,12 +6558,14 @@ void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) fil
     const float FcHS = settings.FREQ_HS_HZ;     // Frequency HighShelf(Hz)
     const float QS = settings.QUALITY_SLOPE;    // Quality Slope (Shelf)
 
-    float normFreqLS = FcLS / m_i2s_items.sampleRate;    // filter cut off frequency
-    float normFreqPEQ = FcPKEQ / m_i2s_items.sampleRate; // filter center frequency
-    float normFreqHS = FcHS / m_i2s_items.sampleRate;    // filter cut off frequency
+    float normFreqLS = fminf(0.45f, FcLS / fmaxf(8000.0f, m_i2s_items.sampleRate));    // filter cut off frequency
+    float normFreqPEQ = fminf(0.45f, FcPKEQ / fmaxf(8000.0f, m_i2s_items.sampleRate)); // filter center frequency
+    float normFreqHS = fminf(0.45f, FcHS / fmaxf(8000.0f, m_i2s_items.sampleRate));    // filter cut off frequency
 
-    float total_boost_db = fmax(fmax(fmax(0, m_audio_items.gain_ls_db), m_audio_items.gain_peq_db), m_audio_items.gain_hs_db); // dynamic headroom
-    m_audio_items.pre_gain = powf(10.0, -total_boost_db / 20);
+    // Positive bands really boost. Limit only actual PCM overloads below,
+    // instead of pre-attenuating the entire signal by the sum of EQ gains.
+    m_audio_items.pre_gain = 1.0f;
+    m_eqLimiter.reset(m_i2s_items.sampleRate);
 
     auto dsps_biquad_gen_peakingEQ_f32 = [&](float* c, float f, int8_t g, const float Q) -> void {
         float A = powf(10.0f, g / 40.0f);
@@ -6595,11 +6607,11 @@ void Audio::IIR_filter(int32_t* sample) {
     dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[0], m_audio_items.state_biquad[0]);
     dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[1], m_audio_items.state_biquad[1]);
     dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[2], m_audio_items.state_biquad[2]);
-    s32[LEFTCHANNEL] = (int32_t)lrintf(fminf(2147483647.0f, fmaxf(-2147483648.0f, s[LEFTCHANNEL])));
-    s32[RIGHTCHANNEL] = (int32_t)lrintf(fminf(2147483647.0f, fmaxf(-2147483648.0f, s[RIGHTCHANNEL])));
-
-    s32[LEFTCHANNEL] = (int32_t)s[LEFTCHANNEL];
-    s32[RIGHTCHANNEL] = (int32_t)s[RIGHTCHANNEL];
+    if (!m_eqLimiter.process(s[LEFTCHANNEL], s[RIGHTCHANNEL])) {
+        memset(m_audio_items.state_biquad, 0, sizeof(m_audio_items.state_biquad));
+    }
+    s32[LEFTCHANNEL] = pcm_saturate(s[LEFTCHANNEL]);
+    s32[RIGHTCHANNEL] = pcm_saturate(s[RIGHTCHANNEL]);
 
     return;
 }
