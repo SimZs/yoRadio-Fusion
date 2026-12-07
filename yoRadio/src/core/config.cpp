@@ -1,3 +1,4 @@
+#include <atomic>
 #include "options.h"
 #include "config.h"
 #include <SPIFFS.h> /* ------------------myTheme webUI upload needed---------------*/ 
@@ -1126,11 +1127,30 @@ uint8_t Config::setVolume(uint8_t val) {
   return store.volume;
 }
 
+// A slider can emit many requests per second. Apply DSP immediately,
+// but persist the three tone values together after the last adjustment.
+static std::atomic<uint32_t> toneSaveAt{0};
+void flushPendingToneSettings() {
+  uint32_t due = toneSaveAt.load(std::memory_order_acquire);
+  if (due && int32_t(millis() - due) >= 0 &&
+      toneSaveAt.compare_exchange_strong(due, 0, std::memory_order_acq_rel)) {
+    config.eepromWrite(EEPROM_START, config.store);
+  }
+}
+
 void Config::setTone(int8_t bass, int8_t middle, int8_t trebble) {
-  saveValue(&store.bass, bass, false);
-  saveValue(&store.middle, middle, false);
-  saveValue(&store.trebble, trebble);
-  player.setTone(store.bass, store.middle, store.trebble);
+  bass = constrain(bass, -12, 12);
+  middle = constrain(middle, -12, 12);
+  trebble = constrain(trebble, -12, 12);
+  const bool changed = store.bass != bass || store.middle != middle || store.trebble != trebble;
+  store.bass = bass;
+  store.middle = middle;
+  store.trebble = trebble;
+  player.setTone(bass, middle, trebble);
+  if (changed) {
+    uint32_t due = millis() + 750;
+    toneSaveAt.store(due ? due : 1, std::memory_order_release);
+  }
   netserver.requestOnChange(EQUALIZER, 0);
 }
 
